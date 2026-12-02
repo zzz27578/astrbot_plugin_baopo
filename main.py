@@ -1,25 +1,20 @@
 from __future__ import annotations
 
-import inspect
 import json
 import re
-import shutil
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
-from astrbot.api.star import Context, Star, register
+from astrbot.api.star import Context, Star
+from astrbot.core.agent.run_context import ContextWrapper
 
 
 PLUGIN_NAME = "astrbot_plugin_bao_po"
-PLUGIN_VERSION = "v0.1.2"
-PLUGIN_AUTHOR = "百岁老太"
-PLUGIN_DESC = "爆破：自我总结上下文并换房清理当前对话。"
+PLUGIN_VERSION = "v0.2.0"
 SKILL_NAME = "context-cutover"
-PLUGIN_DIR = Path(__file__).resolve().parent
 SCHEDULE_JOB_NAME = "爆破定时换房"
 
 
@@ -143,59 +138,16 @@ def _parse_time_to_cron(value: str) -> str:
     return f"{minute} {hour} * * *"
 
 
-def _safe_getattr(value: Any, name: str) -> Any:
-    try:
-        return getattr(value, name)
-    except Exception:
-        return None
-
-
-def _is_message_event(value: Any) -> bool:
-    if isinstance(value, AstrMessageEvent):
-        return True
-    return (
-        value is not None
-        and callable(_safe_getattr(value, "get_message_str"))
-        and _safe_getattr(value, "unified_msg_origin") is not None
-        and callable(_safe_getattr(value, "get_platform_id"))
-        and callable(_safe_getattr(value, "set_extra"))
-    )
-
-
-def _follow_attr_path(value: Any, path: tuple[str, ...]) -> Any:
-    current = value
-    for attr_name in path:
-        current = _safe_getattr(current, attr_name)
-        if current is None:
-            return None
-    return current
-
-
-def _as_message_event(value: Any) -> AstrMessageEvent | None:
-    if _is_message_event(value):
-        return value
-    return None
-
-
 def _resolve_message_event(value: Any) -> AstrMessageEvent | None:
-    # Official AstrBot paths first, then narrow fallbacks for older wrapper shapes.
-    for path in (
-        (),
-        ("context", "event"),
-        ("event",),
-        ("_event",),
-        ("message_event",),
-        ("astr_event",),
-        ("source_event",),
-        ("context",),
-    ):
-        event = _as_message_event(_follow_attr_path(value, path))
-        if event is not None:
+    if isinstance(value, AstrMessageEvent):
+        return value
+    if isinstance(value, ContextWrapper):
+        event = getattr(value.context, "event", None)
+        if isinstance(event, AstrMessageEvent):
             return event
     return None
 
 
-@register(PLUGIN_NAME, PLUGIN_AUTHOR, PLUGIN_DESC, PLUGIN_VERSION)
 class BaoPoPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig = None):
         super().__init__(context)
@@ -245,7 +197,7 @@ class BaoPoPlugin(Star):
     @filter.llm_tool(name="perform_memory_transfer")
     async def perform_memory_transfer(
         self,
-        event: Any = None,
+        event: AstrMessageEvent,
         diary_summary: str = "",
         user_confirmed: bool = False,
     ):
@@ -349,7 +301,6 @@ class BaoPoPlugin(Star):
         if curr_cid and curr_cid != new_cid and _bool_config(self.config, "delete_old_conversation", True):
             await conv_mgr.delete_conversation(umo, curr_cid)
 
-        event.set_extra("_clean_ltm_session", False)
         return "爆破完成：旧上下文已清理，前情提要已注入新会话。"
 
     async def _build_summary(
@@ -406,26 +357,25 @@ class BaoPoPlugin(Star):
         )
 
     def _sync_skill_installation(self) -> None:
-        if not _bool_config(self.config, "install_context_cutover_skill", True):
-            try:
-                from astrbot.core.skills.skill_manager import SkillManager
-
-                SkillManager().set_skill_active(SKILL_NAME, False)
-            except Exception:
-                pass
-            return
-
+        enabled = _bool_config(self.config, "install_context_cutover_skill", True)
         try:
             from astrbot.core.skills.skill_manager import SkillManager
-            from astrbot.core.utils.astrbot_path import get_astrbot_skills_path
 
-            src = PLUGIN_DIR / "skills" / SKILL_NAME
-            dst = Path(get_astrbot_skills_path()) / SKILL_NAME
-            if src.exists():
-                shutil.copytree(src, dst, dirs_exist_ok=True)
-            SkillManager().set_skill_active(SKILL_NAME, True)
+            skill_mgr = SkillManager()
+            plugin_skill = next(
+                (
+                    entry
+                    for entry in skill_mgr.list_skills(include_same_names=True)
+                    if entry.name == SKILL_NAME and entry.source_type == "plugin"
+                ),
+                None,
+            )
+            if plugin_skill is not None:
+                skill_mgr.save_skill_switch(plugin_skill.resource_ref, enabled)
+            else:
+                skill_mgr.set_skill_active(SKILL_NAME, enabled)
         except Exception as exc:
-            logger.warning(f"[爆破] 安装 context-cutover skill 失败: {exc}")
+            logger.warning(f"[爆破] 同步 context-cutover skill 状态失败: {exc}")
 
     async def _sync_scheduled_cutover(self) -> None:
         cron_mgr = getattr(self.context, "cron_manager", None)
@@ -500,9 +450,7 @@ class BaoPoPlugin(Star):
             return
         save = getattr(self.config, "save_config", None)
         if callable(save):
-            result = save()
-            if inspect.isawaitable(result):
-                logger.warning("[爆破] 配置保存返回了协程，请在 WebUI 中确认配置是否已保存。")
+            save()
 
     def _status_text(self) -> str:
         return (
