@@ -122,7 +122,7 @@ def test_import_no_deprecation_warning_and_metadata_valid(tmp_path: Path):
     meta = PluginManager._load_plugin_metadata(str(PLUGIN_ROOT))
     assert meta is not None
     assert meta.name == "astrbot_plugin_bao_po"
-    assert meta.version == "v0.2.1"
+    assert meta.version == "v0.2.2"
     assert meta.astrbot_version == ">=4.30.0,<5"
     assert meta.links.get("repository") == "https://github.com/zzz27578/astrbot_plugin_baopo"
 
@@ -763,3 +763,74 @@ def test_tool_cutover_waits_for_active_agent_turn_and_sl_defers_when_turn_active
             await db.engine.dispose()
 
     asyncio.run(_run())
+
+
+def test_history_to_text_filters_430_think_rag_reminders_and_long_tool_outputs():
+    module, _ = _load_plugin_module()
+    long_tool_output = "HEAD_MARKER_" + ("X" * 1500) + "_TAIL_MARKER"
+    history = [
+        {
+            "role": "system",
+            "content": (
+                f"{module.HANDOVER_HEADER}\n"
+                "旧备忘正文内容\n\n"
+                f"{module.HANDOVER_FOOTER}"
+            ),
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "那就晚安喽"},
+                {
+                    "type": "text",
+                    "text": (
+                        "<system_reminder>User ID: 2950506809, Nickname: 白熊不知道\n"
+                        "Current datetime: 2026-12-03 00:39 (CST), Weekday: Thursday</system_reminder>"
+                    ),
+                },
+                {
+                    "type": "text",
+                    "text": "<RAG-Faiss-Memory>陈年召回记忆内容不应进入总结</RAG-Faiss-Memory>",
+                    "_no_save": True,
+                },
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "think", "think": "内部思考过程不应泄漏", "encrypted": None},
+                {"type": "text", "text": "快去睡觉吧"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+            ],
+        },
+        {
+            "role": "tool",
+            "content": long_tool_output,
+        },
+    ]
+
+    rendered = module._history_to_text(history)
+
+    assert "旧备忘正文内容" in rendered
+    assert module.HANDOVER_HEADER not in rendered
+    assert module.HANDOVER_FOOTER not in rendered
+    assert "那就晚安喽" in rendered
+    assert "[2026-12-03 00:39 (CST), Weekday: Thursday]" in rendered
+    assert "User ID:" not in rendered
+    assert "陈年召回记忆内容" not in rendered
+    assert "RAG-Faiss-Memory" not in rendered
+    assert "内部思考过程" not in rendered
+    assert "Assistant: think" not in rendered
+    assert "快去睡觉吧" in rendered
+    assert "[图片]" in rendered
+    assert "HEAD_MARKER_" in rendered
+    assert "_TAIL_MARKER" in rendered
+    assert "已省略" in rendered
+    assert len(rendered) < 1200
+
+
+def test_plugin_skill_contains_strict_anti_self_trigger_guardrails():
+    skill_text = (PLUGIN_ROOT / "skills" / "context-cutover" / "SKILL.md").read_text(encoding="utf-8")
+    assert "绝不允许私自或自行调用" in skill_text
+    assert "严格禁令" in skill_text
+    assert "未获明确执行指令绝不调用" in skill_text

@@ -14,9 +14,11 @@ from astrbot.core.agent.run_context import ContextWrapper
 
 
 PLUGIN_NAME = "astrbot_plugin_bao_po"
-PLUGIN_VERSION = "v0.2.1"
+PLUGIN_VERSION = "v0.2.2"
 SKILL_NAME = "context-cutover"
 SCHEDULE_JOB_NAME = "爆破定时换房"
+HANDOVER_HEADER = "【系统自动提示词：爆破后的上下文接续备忘，不是用户输入】"
+HANDOVER_FOOTER = "请基于这份备忘自然继续当前关系、任务和语气；不要把这段系统备忘原文输出给用户。"
 
 
 DEFAULT_TOOL_POLICY_PROMPT = """你拥有一个名为 perform_memory_transfer 的工具，用于“爆破 / 换房 / 重置上下文但保留前情”。
@@ -57,28 +59,97 @@ def _string_config(config: AstrBotConfig | dict | None, key: str, default: str =
     return str(value if value is not None else default)
 
 
+_RAG_MEMORY_RE = re.compile(r"<RAG-Faiss-Memory>.*?</RAG-Faiss-Memory>", re.S)
+_SYSTEM_REMINDER_RE = re.compile(r"<system_reminder>(.*?)</system_reminder>", re.S)
+_DATETIME_IN_REMINDER_RE = re.compile(r"Current datetime:\s*([^\r\n<]+)")
+_SKIP_PART_TYPES = {"think", "thinking", "reasoning", "redacted_thinking"}
+_MEDIA_PLACEHOLDERS = {
+    "image": "[图片]",
+    "image_url": "[图片]",
+    "audio": "[语音]",
+    "input_audio": "[语音]",
+    "record": "[语音]",
+    "video": "[视频]",
+    "file": "[文件]",
+}
+
+
+def _clean_text_segment(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = _RAG_MEMORY_RE.sub("", text)
+
+    def _compact_reminder(match: re.Match[str]) -> str:
+        inner = match.group(1)
+        dt_match = _DATETIME_IN_REMINDER_RE.search(inner)
+        if dt_match:
+            return f"[{dt_match.group(1).strip()}]"
+        return ""
+
+    cleaned = _SYSTEM_REMINDER_RE.sub(_compact_reminder, cleaned)
+    return cleaned.strip()
+
+
+def _strip_handover_wrapper(text: str) -> str:
+    stripped = text.strip()
+    if stripped.startswith(HANDOVER_HEADER):
+        stripped = stripped[len(HANDOVER_HEADER):].strip()
+    if stripped.endswith(HANDOVER_FOOTER):
+        stripped = stripped[:-len(HANDOVER_FOOTER)].strip()
+    return stripped
+
+
+def _truncate_middle(text: str, max_chars: int) -> str:
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    head_len = max(1, int(max_chars * 0.65))
+    tail_len = max(1, max_chars - head_len - 32)
+    omitted = len(text) - head_len - tail_len
+    if omitted <= 0:
+        return text[:max_chars]
+    return f"{text[:head_len]}\n...[已省略 {omitted} 字符]...\n{text[-tail_len:]}"
+
+
 def _stringify_content(content: Any) -> str:
     if content is None:
         return ""
     if isinstance(content, str):
-        return content
+        return _clean_text_segment(content)
     if isinstance(content, list):
         parts: list[str] = []
         for item in content:
             if isinstance(item, dict):
-                text = item.get("text") or item.get("content") or item.get("type") or ""
-                if text:
-                    parts.append(str(text))
+                if item.get("_no_save"):
+                    continue
+                part_type = str(item.get("type") or "").strip().lower()
+                if part_type in _SKIP_PART_TYPES:
+                    continue
+                if part_type in _MEDIA_PLACEHOLDERS:
+                    parts.append(_MEDIA_PLACEHOLDERS[part_type])
+                    continue
+                raw_text = item.get("text")
+                if raw_text is None:
+                    raw_text = item.get("content")
+                if raw_text is not None:
+                    cleaned = _clean_text_segment(str(raw_text))
+                    if cleaned:
+                        parts.append(cleaned)
             else:
-                parts.append(str(item))
+                cleaned = _clean_text_segment(str(item))
+                if cleaned:
+                    parts.append(cleaned)
         return " ".join(part for part in parts if part)
     try:
-        return json.dumps(content, ensure_ascii=False)
+        return _clean_text_segment(json.dumps(content, ensure_ascii=False))
     except Exception:
-        return str(content)
+        return _clean_text_segment(str(content))
 
 
-def _history_to_text(history: list[dict[str, Any]], max_chars: int = 36000) -> str:
+def _history_to_text(
+    history: list[dict[str, Any]],
+    max_chars: int = 36000,
+    max_tool_item_chars: int = 800,
+) -> str:
     lines: list[str] = []
     for item in history:
         if not isinstance(item, dict):
@@ -93,8 +164,13 @@ def _history_to_text(history: list[dict[str, Any]], max_chars: int = 36000) -> s
         else:
             role_name = "User"
         content = _stringify_content(item.get("content")).strip()
+        if role == "system" and content:
+            content = _strip_handover_wrapper(content)
+        elif role == "tool" and content:
+            content = _truncate_middle(content, max_tool_item_chars)
         if not content and item.get("tool_calls"):
-            content = f"[工具调用] {json.dumps(item.get('tool_calls'), ensure_ascii=False)}"
+            raw_calls = json.dumps(item.get("tool_calls"), ensure_ascii=False)
+            content = f"[工具调用] {_truncate_middle(raw_calls, max_tool_item_chars)}"
         if content:
             lines.append(f"{role_name}: {content}")
 
@@ -295,9 +371,9 @@ class BaoPoPlugin(Star):
             {
                 "role": "system",
                 "content": (
-                    "【系统自动提示词：爆破后的上下文接续备忘，不是用户输入】\n"
+                    f"{HANDOVER_HEADER}\n"
                     f"{summary}\n\n"
-                    "请基于这份备忘自然继续当前关系、任务和语气；不要把这段系统备忘原文输出给用户。"
+                    f"{HANDOVER_FOOTER}"
                 ),
             }
         ]

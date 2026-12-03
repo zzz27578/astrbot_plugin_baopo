@@ -1,5 +1,12 @@
 # 更新日志
 
+## v0.2.2
+
+- 强化插件自带 `skills/context-cutover/SKILL.md` 的工具调用安全规则：在 `description` 与原则首条明确“仅在用户明确指示（或用户主动配置的定时任务）下使用，严禁私自或自行调用”，完整继承本地旧副本的安全边界。
+- 修复 AstrBot `4.30.0` 对话历史解析中的噪声与 Bug：
+  - `_stringify_content()` 跳过 `think`/`thinking`/`reasoning` 内部思考块，不再把 `"think"` 等字段名误拼入总结输入；跳过 `_no_save` 瞬态块与 `<RAG-Faiss-Memory>` 召回记忆块，并将每条用户消息重复附带的 `<system_reminder>` 样板精简为紧凑时间戳；媒体块转为简洁占位符。
+  - `_history_to_text()` 对单条超长 `tool` 输出和 `tool_calls` 参数进行中间折叠，并剥离既有接续备忘的外层模板前后缀，避免总结输入被源码/SKILL 原文与套娃模板撑大。
+
 ## v0.2.1
 
 - 修复在 AstrBot `4.30.0` 事件溯源持久化（`ConversationEventWriter`）下，通过 LLM 工具 `perform_memory_transfer` 触发爆破且启用 `delete_old_conversation` 时，因在当前轮次尚未结算前同步删除旧会话而触发 `ConversationPersistenceError: Conversation context was not acknowledged`（`ValueError: Conversation not found`）导致本轮回复失败的问题。
