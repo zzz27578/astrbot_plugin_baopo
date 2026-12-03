@@ -1,8 +1,8 @@
 name: astrbot_plugin_bao_po
 display_name: 爆破
-desc: 自我总结上下文并换房清理当前对话的 AstrBot 插件。
-short_desc: 上下文爆破、换房、重置接续。
-version: v0.2.2
+desc: 小窝插件的外部增强插件：直接联动小窝读取当前会话最新日记带入新对话，并物理爆破清理旧上下文。
+short_desc: 小窝外部增强：带入最新日记并爆破换房。
+version: v0.3.0
 author: 百岁老太
 repo: https://github.com/zzz27578/astrbot_plugin_baopo
 astrbot_version: ">=4.30.0,<5"

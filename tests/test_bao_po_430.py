@@ -4,11 +4,14 @@ import asyncio
 import importlib.util
 import inspect
 import json
+import os
 import sys
 import warnings
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -38,6 +41,7 @@ from astrbot.core.utils.session_lock import session_lock_manager
 
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+CST = ZoneInfo("Asia/Shanghai")
 
 
 def _load_plugin_module():
@@ -59,22 +63,91 @@ def _make_event(
     platform_id: str = "aiocqhttp",
     session_id: str = "group_1001",
     sender_id: str = "2002",
+    message_type: MessageType = MessageType.GROUP_MESSAGE,
 ) -> AstrMessageEvent:
     msg = AstrBotMessage()
-    msg.type = MessageType.GROUP_MESSAGE
+    msg.type = message_type
     msg.self_id = "999999"
     msg.session_id = session_id
-    msg.group_id = session_id
+    if message_type == MessageType.GROUP_MESSAGE:
+        msg.group_id = session_id
     msg.message_id = "msg_1"
     msg.sender = MessageMember(user_id=sender_id, nickname="Tester")
     msg.message = [Plain(text)]
     msg.message_str = text
-    meta = PlatformMetadata(name="aiocqhttp", description="test", id=platform_id)
+    meta = PlatformMetadata(name=platform_id, description="test", id=platform_id)
     return AstrMessageEvent(
         message_str=text,
         message_obj=msg,
         platform_meta=meta,
         session_id=session_id,
+    )
+
+
+def _write_nest_diary_file(
+    nest_root: Path,
+    *,
+    date_str: str,
+    title: str,
+    body: str,
+    notebook_id: str = "default",
+    notebook_name: str = "小莫日记本",
+    origin_umo: str = "",
+    mtime_dt: datetime | None = None,
+    legacy: bool = False,
+) -> Path:
+    year, month, _day = date_str.split("-")
+    if legacy:
+        path = nest_root / "modules" / "diary" / year / month / f"{date_str}.md"
+    else:
+        path = nest_root / "modules" / "diary" / "notebooks" / notebook_id / "entries" / year / month / f"{date_str}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frontmatter = {
+        "date": date_str,
+        "notebook_id": notebook_id,
+        "notebook_name": notebook_name,
+        "origin_umo": origin_umo,
+        "title": title,
+        "mood": ["安心"],
+        "tags": ["日常"],
+        "people": ["老爸"],
+        "media_refs": ["/media/blobs/abcdef1234567890abcdef1234567890.png"],
+        "importance": 3,
+        "source": "bot",
+        "revision": 1,
+    }
+    lines = ["---"]
+    for k, v in frontmatter.items():
+        lines.append(f"{k}: {json.dumps(v, ensure_ascii=False)}")
+    lines.extend(["---", "", f"# {title}", "", body.rstrip(), ""])
+    path.write_text("\n".join(lines), encoding="utf-8")
+    if mtime_dt is not None:
+        ts = mtime_dt.timestamp()
+        os.utime(path, (ts, ts))
+    return path
+
+
+def _write_nest_notebooks(nest_root: Path, items: list[dict]) -> Path:
+    reg = nest_root / "modules" / "diary" / "notebooks.json"
+    reg.parent.mkdir(parents=True, exist_ok=True)
+    reg.write_text(json.dumps({"items": items}, ensure_ascii=False, indent=2), encoding="utf-8")
+    return reg
+
+
+def _make_fake_nest_plugin(nest_root: Path, notebooks: list[dict], *, diary_enabled: bool = True):
+    nb_objs = [SimpleNamespace(**item) for item in notebooks]
+    return SimpleNamespace(
+        data_dir=nest_root,
+        config={"timezone": "Asia/Shanghai"},
+        client=SimpleNamespace(
+            diary_service=SimpleNamespace(
+                paths=SimpleNamespace(root=nest_root),
+                notebooks=SimpleNamespace(list_notebooks=lambda: list(nb_objs)),
+            ),
+            service_settings=SimpleNamespace(
+                load=lambda: SimpleNamespace(enable_diary_module=diary_enabled),
+            ),
+        ),
     )
 
 
@@ -119,10 +192,14 @@ def test_import_no_deprecation_warning_and_metadata_valid(tmp_path: Path):
     assert dep_warnings == [], f"Unexpected DeprecationWarning: {dep_warnings}"
     assert hasattr(module, "BaoPoPlugin")
 
+    # Verify perform_memory_transfer no longer asks LLM for diary_summary
+    sig = inspect.signature(module.BaoPoPlugin.perform_memory_transfer)
+    assert list(sig.parameters.keys()) == ["self", "event", "user_confirmed"]
+
     meta = PluginManager._load_plugin_metadata(str(PLUGIN_ROOT))
     assert meta is not None
     assert meta.name == "astrbot_plugin_bao_po"
-    assert meta.version == "v0.2.2"
+    assert meta.version == "v0.3.0"
     assert meta.astrbot_version == ">=4.30.0,<5"
     assert meta.links.get("repository") == "https://github.com/zzz27578/astrbot_plugin_baopo"
 
@@ -132,8 +209,8 @@ def test_import_no_deprecation_warning_and_metadata_valid(tmp_path: Path):
         "enable_cutover",
         "enable_llm_tool",
         "require_explicit_confirmation",
-        "use_current_provider_for_summary",
-        "fallback_summary_provider_id",
+        "recent_diary_hours",
+        "nest_data_dir",
         "enable_tool_policy_prompt",
         "tool_policy_prompt",
         "install_context_cutover_skill",
@@ -145,15 +222,19 @@ def test_import_no_deprecation_warning_and_metadata_valid(tmp_path: Path):
         "scheduled_note",
     }
     assert set(schema.keys()) == expected_keys
+    assert "use_current_provider_for_summary" not in schema
+    assert "fallback_summary_provider_id" not in schema
 
     cfg = AstrBotConfig(config_path=str(tmp_path / "bao_po_config.json"), schema=schema)
     assert cfg["enable_cutover"] is True
+    assert cfg["recent_diary_hours"] == 36
+    assert cfg["nest_data_dir"] == ""
     assert cfg["delete_old_conversation"] is True
     assert cfg["scheduled_time"] == "03:00"
     assert cfg["scheduled_timezone"] == "Asia/Shanghai"
 
 
-def test_sl_command_real_430_event_sourced_conversation_cutover(tmp_path: Path):
+def test_sl_command_direct_nest_plugin_linkage_and_zero_llm_calls(tmp_path: Path):
     module, _ = _load_plugin_module()
     mem_sp = _InMemorySP()
 
@@ -163,44 +244,97 @@ def test_sl_command_real_430_event_sourced_conversation_cutover(tmp_path: Path):
         try:
             with patch("astrbot.core.conversation_mgr.sp", mem_sp):
                 conv_mgr = ConversationManager(db)
-                event = _make_event("/sl 记得继续排查接口超时")
-                other_event = _make_event("并发中的旧消息")
+                event = _make_event(
+                    "/sl 记得明天上午九点提醒彩排",
+                    platform_id="小墨",
+                    session_id="2950506809",
+                    sender_id="2950506809",
+                    message_type=MessageType.FRIEND_MESSAGE,
+                )
+                other_event = _make_event(
+                    "并发中的旧消息",
+                    platform_id="小墨",
+                    session_id="2950506809",
+                    sender_id="2950506809",
+                    message_type=MessageType.FRIEND_MESSAGE,
+                )
                 umo = event.unified_msg_origin
+
+                nest_root = tmp_path / "nest_data"
+                today_str = datetime.now(CST).date().isoformat()
+                _write_nest_diary_file(
+                    nest_root,
+                    date_str=today_str,
+                    title="投篮补考过关与双端加固",
+                    body=(
+                        "今天上午投篮补考顺利过关，下午做了物理实验。\n"
+                        "![配图](/media/blobs/0123456789abcdef0123456789abcdef.png)\n"
+                        "附带路径 /media/blobs/fedcba9876543210fedcba9876543210.jpg 不应残留。\n"
+                        "明天上午九点有手语操彩排。"
+                    ),
+                    notebook_id="default",
+                    notebook_name="小莫日记本",
+                    origin_umo=umo,
+                )
+                nest_plugin = _make_fake_nest_plugin(
+                    nest_root,
+                    [
+                        {
+                            "id": "default",
+                            "name": "小莫日记本",
+                            "origin_umo": umo,
+                            "origin_aliases": [],
+                            "platform_id": "小墨",
+                            "message_type": "FriendMessage",
+                            "session_id": "2950506809",
+                            "protocol_audit_tag": "",
+                        }
+                    ],
+                )
 
                 old_cid = await conv_mgr.new_conversation(
                     umo,
                     event.get_platform_id(),
                     persona_id="persona_mo",
                     content=[
-                        {"role": "user", "content": "帮我看看网关 504 报错"},
-                        {"role": "assistant", "content": "已定位到 upstream 超时配置。"},
+                        {"role": "user", "content": "旧对话里的一堆杂七杂八"},
+                        {"role": "assistant", "content": "收到"},
                     ],
                     title="旧会话",
                 )
 
-                llm_calls: list[dict] = []
-
-                async def fake_get_provider_id(target_umo: str) -> str:
-                    assert target_umo == umo
-                    return "prov_primary"
-
-                async def fake_llm_generate(**kwargs):
-                    llm_calls.append(kwargs)
-                    return SimpleNamespace(completion_text="前情提要：正在排查网关 504 超时，需继续检查 upstream。")
+                async def forbid_llm_generate(**_kwargs):
+                    raise AssertionError("llm_generate must NEVER be called in v0.3.0")
 
                 ctx = SimpleNamespace(
                     conversation_manager=conv_mgr,
-                    get_current_chat_provider_id=fake_get_provider_id,
-                    llm_generate=fake_llm_generate,
+                    llm_generate=forbid_llm_generate,
+                    get_registered_star=lambda name: SimpleNamespace(name=name, star_cls=nest_plugin)
+                    if name == module.NEST_PLUGIN_NAME
+                    else None,
                 )
                 plugin = module.BaoPoPlugin(
                     ctx,
                     {
                         "enable_cutover": True,
-                        "use_current_provider_for_summary": True,
                         "delete_old_conversation": True,
+                        "recent_diary_hours": 36,
                     },
                 )
+
+                # /sl status should report Nest plugin linkage and matched diary
+                status_event = _make_event(
+                    "/sl status",
+                    platform_id="小墨",
+                    session_id="2950506809",
+                    sender_id="2950506809",
+                    message_type=MessageType.FRIEND_MESSAGE,
+                )
+                status_results = [r async for r in plugin.sl_command(status_event)]
+                status_txt = status_results[0].get_plain_text()
+                assert "已直连小窝插件实例" in status_txt
+                assert "小莫日记本" in status_txt
+                assert "投篮补考过关与双端加固" in status_txt
 
                 active_event_registry.register(event)
                 active_event_registry.register(other_event)
@@ -211,14 +345,11 @@ def test_sl_command_real_430_event_sourced_conversation_cutover(tmp_path: Path):
                     active_event_registry.unregister(other_event)
 
                 assert len(results) == 1
-                assert "爆破完成" in results[0].get_plain_text()
+                reply_txt = results[0].get_plain_text()
+                assert "爆破完成" in reply_txt
+                assert "投篮补考过关与双端加固" in reply_txt
                 assert other_event.is_stopped() is True
                 assert event.is_stopped() is False
-
-                assert len(llm_calls) == 1
-                assert llm_calls[0]["chat_provider_id"] == "prov_primary"
-                assert "网关 504 报错" in llm_calls[0]["prompt"]
-                assert "记得继续排查接口超时" in llm_calls[0]["prompt"]
 
                 new_cid = await conv_mgr.get_curr_conversation_id(umo)
                 assert new_cid is not None and new_cid != old_cid
@@ -232,9 +363,18 @@ def test_sl_command_real_430_event_sourced_conversation_cutover(tmp_path: Path):
                 stored_history = json.loads(new_conv.history)
                 assert len(stored_history) == 1
                 assert stored_history[0]["role"] == "system"
-                assert "正在排查网关 504 超时" in stored_history[0]["content"]
+                injected = stored_history[0]["content"]
+                assert f"最近小窝日记（{today_str}）《投篮补考过关与双端加固》" in injected
+                assert "今天上午投篮补考顺利过关" in injected
+                assert "明天上午九点有手语操彩排。" in injected
+                assert "记得明天上午九点提醒彩排" in injected
+                # Frontmatter & media blob hashes must NOT be present
+                assert "notebook_id:" not in injected
+                assert "media_refs" not in injected
+                assert "/media/blobs/" not in injected
+                assert "![配图]" not in injected
 
-                # Verify AstrBot 4.30 event store projection + ToolLoopAgentRunner load_messages + follow-up turn
+                # Verify AstrBot 4.30 event store projection + load_messages + follow-up turn
                 snapshot = await db.conversation_store.read(new_cid)
                 assert snapshot is not None
                 assert snapshot.messages == stored_history
@@ -244,19 +384,135 @@ def test_sl_command_real_430_event_sourced_conversation_cutover(tmp_path: Path):
 
                 await conv_mgr.add_message_pair(
                     new_cid,
-                    {"role": "user", "content": "继续刚才的排查"},
-                    {"role": "assistant", "content": "好的，我们继续看 upstream 超时参数。"},
+                    {"role": "user", "content": "早安"},
+                    {"role": "assistant", "content": "早呀，别忘了上午九点手语操彩排。"},
                 )
                 after_turn = await conv_mgr.get_conversation(umo, new_cid)
-                after_history = json.loads(after_turn.history)
-                assert [m["role"] for m in after_history] == ["system", "user", "assistant"]
+                assert [m["role"] for m in json.loads(after_turn.history)] == ["system", "user", "assistant"]
         finally:
             await db.engine.dispose()
 
     asyncio.run(_run())
 
 
-def test_tool_confirmation_context_wrapper_and_fallback_summary(tmp_path: Path):
+def test_midnight_date_alignment_recency_single_entry_and_session_isolation(tmp_path: Path):
+    module, _ = _load_plugin_module()
+    nest_root = tmp_path / "nest_data"
+    user_umo = "小墨:FriendMessage:2950506809"
+    group_umo = "小墨:GroupMessage:888888"
+
+    _write_nest_notebooks(
+        nest_root,
+        [
+            {
+                "id": "default",
+                "name": "小莫日记本",
+                "origin_umo": user_umo,
+                "origin_aliases": ["小墨:private:2950506809"],
+                "platform_id": "小墨",
+                "message_type": "FriendMessage",
+                "session_id": "2950506809",
+                "protocol_audit_tag": "umo:v1:小墨:private:2950506809:FriendMessage",
+            }
+        ],
+    )
+
+    now_midnight = datetime(2026, 12, 3, 0, 5, 0, tzinfo=CST)
+
+    # 1. Yesterday's diary just written at 00:00:32 CST
+    _write_nest_diary_file(
+        nest_root,
+        date_str="2026-12-02",
+        title="十二月二日日记",
+        body="这是昨晚刚写好的十二月二日正文。",
+        notebook_id="default",
+        origin_umo=user_umo,
+        mtime_dt=datetime(2026, 12, 3, 0, 0, 32, tzinfo=CST),
+    )
+    # 2. Month-old diary edited in WebUI 1 minute ago (newer mtime, MUST be ignored by date alignment!)
+    _write_nest_diary_file(
+        nest_root,
+        date_str="2026-11-15",
+        title="陈年旧日记",
+        body="陈年旧账绝不能被误抓进来。",
+        notebook_id="default",
+        origin_umo=user_umo,
+        mtime_dt=datetime(2026, 12, 3, 0, 4, 0, tzinfo=CST),
+    )
+    # 3. Snapshot file with today's date (MUST be ignored!)
+    snap = nest_root / "modules" / "diary" / "snapshots" / "default" / "2026" / "12" / "2026-12-03" / "snap.md"
+    snap.parent.mkdir(parents=True, exist_ok=True)
+    snap.write_text("# 快照不应被读到", encoding="utf-8")
+
+    # Test filesystem fallback via nest_data_dir (no registered Nest plugin)
+    plugin = module.BaoPoPlugin(
+        SimpleNamespace(),
+        {"nest_data_dir": str(nest_root), "recent_diary_hours": 36, "scheduled_timezone": "Asia/Shanghai"},
+    )
+
+    # Midnight 00:05 -> picks 2026-12-02 (yesterday), ignores 2026-11-15!
+    res_midnight = plugin._lookup_latest_nest_diary(user_umo, now=now_midnight)
+    assert res_midnight.source_mode == "filesystem"
+    assert res_midnight.record is not None
+    assert res_midnight.record.date == "2026-12-02"
+    assert "十二月二日正文" in res_midnight.record.body
+    assert "陈年旧账" not in res_midnight.record.body
+
+    # Alias UMO also matches the same notebook cleanly
+    res_alias = plugin._lookup_latest_nest_diary("小墨:private:2950506809", now=now_midnight)
+    assert res_alias.record is not None and res_alias.record.date == "2026-12-02"
+
+    # Another group UMO MUST NOT read user's bound default notebook!
+    res_group = plugin._lookup_latest_nest_diary(group_umo, now=now_midnight)
+    assert res_group.record is None
+    assert "尚未绑定" in res_group.reason
+
+    # When today's diary (2026-12-03) is written later that day, ONLY 2026-12-03 is picked (single entry!)
+    now_evening = datetime(2026, 12, 3, 21, 0, 0, tzinfo=CST)
+    _write_nest_diary_file(
+        nest_root,
+        date_str="2026-12-03",
+        title="十二月三日新日记",
+        body="今天的新内容，只带这一篇。",
+        notebook_id="default",
+        origin_umo=user_umo,
+        mtime_dt=datetime(2026, 12, 3, 20, 58, 0, tzinfo=CST),
+    )
+    res_evening = plugin._lookup_latest_nest_diary(user_umo, now=now_evening)
+    assert res_evening.record is not None
+    assert res_evening.record.date == "2026-12-03"
+    assert "今天的新内容" in res_evening.record.body
+    assert "十二月二日正文" not in res_evening.record.body
+
+    # When mtime is older than recent_diary_hours (e.g., 2h window at 23:30), returns None
+    plugin_tight = module.BaoPoPlugin(
+        SimpleNamespace(),
+        {"nest_data_dir": str(nest_root), "recent_diary_hours": 1, "scheduled_timezone": "Asia/Shanghai"},
+    )
+    res_stale = plugin_tight._lookup_latest_nest_diary(user_umo, now=datetime(2026, 12, 3, 23, 30, 0, tzinfo=CST))
+    assert res_stale.record is None
+
+    # Unbound default notebook fallback works for fresh Nest installs
+    fresh_root = tmp_path / "fresh_nest"
+    _write_nest_notebooks(fresh_root, [{"id": "default", "name": "默认日记本", "origin_umo": ""}])
+    _write_nest_diary_file(
+        fresh_root,
+        date_str="2026-12-03",
+        title="未绑定默认日记",
+        body="默认日记本正文。",
+        notebook_id="default",
+        mtime_dt=datetime(2026, 12, 3, 20, 59, 0, tzinfo=CST),
+    )
+    plugin_fresh = module.BaoPoPlugin(
+        SimpleNamespace(),
+        {"nest_data_dir": str(fresh_root), "recent_diary_hours": 36, "scheduled_timezone": "Asia/Shanghai"},
+    )
+    res_fresh = plugin_fresh._lookup_latest_nest_diary("any_plat:FriendMessage:12345", now=now_evening)
+    assert res_fresh.record is not None
+    assert res_fresh.record.title == "未绑定默认日记"
+
+
+def test_tool_confirmation_context_wrapper_and_no_diary_fallback(tmp_path: Path):
     module, _ = _load_plugin_module()
     mem_sp = _InMemorySP()
 
@@ -268,69 +524,45 @@ def test_tool_confirmation_context_wrapper_and_fallback_summary(tmp_path: Path):
                 conv_mgr = ConversationManager(db)
                 vague_event = _make_event("感觉上下文有点乱了")
 
-                attempted_providers: list[str] = []
-
-                async def fake_get_provider_id(_umo: str) -> str:
-                    return "prov_broken"
-
-                async def fake_llm_generate(**kwargs):
-                    attempted_providers.append(kwargs["chat_provider_id"])
-                    if kwargs["chat_provider_id"] == "prov_broken":
-                        raise RuntimeError("primary timeout")
-                    return SimpleNamespace(completion_text="备用模型总结：保留当前任务。")
-
-                ctx = SimpleNamespace(
-                    conversation_manager=conv_mgr,
-                    get_current_chat_provider_id=fake_get_provider_id,
-                    llm_generate=fake_llm_generate,
-                )
+                ctx = SimpleNamespace(conversation_manager=conv_mgr)
                 plugin = module.BaoPoPlugin(
                     ctx,
                     {
                         "enable_cutover": True,
                         "enable_llm_tool": True,
                         "require_explicit_confirmation": True,
-                        "use_current_provider_for_summary": True,
-                        "fallback_summary_provider_id": "prov_backup",
                         "delete_old_conversation": False,
+                        "nest_data_dir": str(tmp_path / "missing_nest"),
                     },
                 )
 
-                # Unconfirmed vague message must refuse and ask for confirmation
-                refused = await plugin.perform_memory_transfer(
-                    vague_event, diary_summary="草稿", user_confirmed=False
-                )
+                # Unconfirmed vague message must refuse
+                refused = await plugin.perform_memory_transfer(vague_event, user_confirmed=False)
                 assert "需要用户明确确认" in refused
 
-                # Negative phrasing must refuse even when not explicitly confirmed
+                # Negative phrasing must refuse
                 neg_event = _make_event("先不要爆破")
-                refused_neg = await plugin.perform_memory_transfer(
-                    neg_event, diary_summary="草稿", user_confirmed=False
-                )
+                refused_neg = await plugin.perform_memory_transfer(neg_event, user_confirmed=False)
                 assert "需要用户明确确认" in refused_neg
 
-                # ContextWrapper wrapping AstrAgentContext with explicit user request succeeds
+                # ContextWrapper wrapping AstrAgentContext with explicit request succeeds cleanly even without diary
                 explicit_event = _make_event("帮我立刻爆破上下文")
                 old_cid = await conv_mgr.new_conversation(
                     explicit_event.unified_msg_origin,
                     explicit_event.get_platform_id(),
-                    content=[{"role": "user", "content": "保留这条记忆"}],
+                    content=[{"role": "user", "content": "旧内容"}],
                 )
                 real_ctx = object.__new__(Context)
                 real_ctx.conversation_manager = conv_mgr
-                real_ctx.get_current_chat_provider_id = fake_get_provider_id
-                real_ctx.llm_generate = fake_llm_generate
 
                 wrapped = ContextWrapper(
                     context=AstrAgentContext(context=real_ctx, event=explicit_event)
                 )
-                ok_msg = await plugin.perform_memory_transfer(
-                    wrapped, diary_summary="补充摘要", user_confirmed=False
-                )
+                ok_msg = await plugin.perform_memory_transfer(wrapped, user_confirmed=False)
                 assert "爆破完成" in ok_msg
-                assert attempted_providers == ["prov_broken", "prov_backup"]
+                assert "未检测到最近写入的小窝日记" in ok_msg
 
-                # Also verify via AstrBot 4.30 real call_local_llm_tool decorator_handler contract
+                # Verify via AstrBot 4.30 real call_local_llm_tool decorator_handler contract
                 event_via_exec = _make_event("立刻爆破一下")
                 wrapped_exec = ContextWrapper(
                     context=AstrAgentContext(context=real_ctx, event=event_via_exec)
@@ -341,7 +573,6 @@ def test_tool_confirmation_context_wrapper_and_fallback_summary(tmp_path: Path):
                         context=wrapped_exec,
                         handler=plugin.perform_memory_transfer,
                         method_name="decorator_handler",
-                        diary_summary="工具链摘要",
                         user_confirmed=True,
                     )
                 ]
@@ -354,7 +585,7 @@ def test_tool_confirmation_context_wrapper_and_fallback_summary(tmp_path: Path):
                 new_conv = await conv_mgr.get_conversation(explicit_event.unified_msg_origin, new_cid)
                 parsed_history = json.loads(new_conv.history)
                 assert parsed_history[0]["role"] == "system"
-                assert "备用模型总结" in parsed_history[0]["content"]
+                assert "未检测到最近写入的小窝日记" in parsed_history[0]["content"]
         finally:
             await db.engine.dispose()
 
@@ -400,7 +631,6 @@ def test_skill_sync_uses_native_430_plugin_skill_without_duplicating(tmp_path: P
         plugin = module.BaoPoPlugin(SimpleNamespace(), {"install_context_cutover_skill": True})
         plugin._sync_skill_installation()
 
-        # Must NOT copy duplicate files into local skills_root
         assert not (skills_root / "context-cutover").exists()
         listed = real_mgr.list_skills(include_same_names=True)
         assert len(listed) == 1
@@ -408,7 +638,6 @@ def test_skill_sync_uses_native_430_plugin_skill_without_duplicating(tmp_path: P
         assert listed[0].source_type == "plugin"
         assert listed[0].active is True
 
-        # Disabling config must toggle the native plugin skill off
         plugin.config["install_context_cutover_skill"] = False
         plugin._sync_skill_installation()
         listed_after = real_mgr.list_skills(include_same_names=True)
@@ -419,7 +648,6 @@ def test_skill_sync_uses_native_430_plugin_skill_without_duplicating(tmp_path: P
 def test_cron_manager_signatures_and_sync_lifecycle():
     module, _ = _load_plugin_module()
 
-    # Verify real AstrBot 4.30 CronJobManager signatures match what plugin calls
     add_sig = inspect.signature(CronJobManager.add_active_job)
     for param in ("name", "cron_expression", "timezone", "payload", "description", "enabled", "persistent"):
         assert param in add_sig.parameters
@@ -468,13 +696,11 @@ def test_cron_manager_signatures_and_sync_lifecycle():
         assert cron_mgr.jobs[0].cron_expression == "30 3 * * *"
         assert cron_mgr.jobs[0].payload["session"] == "aiocqhttp:GroupMessage:1001"
 
-        # Update time
         cfg["scheduled_time"] = "04:15"
         await plugin._sync_scheduled_cutover()
         assert len(cron_mgr.jobs) == 1
         assert cron_mgr.jobs[0].cron_expression == "15 4 * * *"
 
-        # Disable removes job
         cfg["enable_scheduled_cutover"] = False
         await plugin._sync_scheduled_cutover()
         assert cron_mgr.jobs == []
@@ -483,13 +709,7 @@ def test_cron_manager_signatures_and_sync_lifecycle():
 
 
 def test_tool_cutover_real_430_tool_loop_with_event_writer_and_deferred_delete(tmp_path: Path):
-    """Reproduces the 2026-12-03 00:37:27 ConversationPersistenceError incident end-to-end.
-
-    When perform_memory_transfer runs inside ToolLoopAgentRunner with an active
-    AstrBot 4.30 ConversationEventWriter bound to old_cid and delete_old_conversation=True,
-    old_cid MUST remain alive until tool result persistence, final assistant reply,
-    save_agent_history, and writer.finish_turn() complete, and MUST be deleted immediately after.
-    """
+    """End-to-end AstrBot 4.30 ToolLoopAgentRunner + ConversationEventWriter + Nest diary handover."""
     module, _ = _load_plugin_module()
     mem_sp = _InMemorySP()
 
@@ -513,16 +733,10 @@ def test_tool_cutover_real_430_tool_loop_with_event_writer_and_deferred_delete(t
                 return LLMResponse(
                     role="tool",
                     tools_call_name=["perform_memory_transfer"],
-                    tools_call_args=[
-                        {
-                            "diary_summary": "用户要求再次执行爆破换房，保留接口超时排查进度与明日日程提醒。",
-                            "user_confirmed": True,
-                        }
-                    ],
+                    tools_call_args=[{"user_confirmed": True}],
                     tools_call_ids=["call_baopo_1"],
                 )
-            # Second step in the same turn must see the tool result and produce a clean closing reply.
-            return LLMResponse(role="assistant", completion_text="换房完成了，我们可以在新会话里继续。")
+            return LLMResponse(role="assistant", completion_text="换房完成了，已经带着小窝最新日记进新房间。")
 
     async def _run():
         db = SQLiteDatabase(str(tmp_path / "tool_loop_430.db"))
@@ -533,29 +747,40 @@ def test_tool_cutover_real_430_tool_loop_with_event_writer_and_deferred_delete(t
                 event = _make_event("那再爆破一次吧")
                 umo = event.unified_msg_origin
 
+                nest_root = tmp_path / "nest_data"
+                yesterday_str = (datetime.now(CST).date() - timedelta(days=1)).isoformat()
+                _write_nest_diary_file(
+                    nest_root,
+                    date_str=yesterday_str,
+                    title="零点刚归档的小窝日记",
+                    body="明天 09:00 有会议提醒，记得提醒老爸别迟到。",
+                    notebook_id="nb_test",
+                    notebook_name="测试日记本",
+                    origin_umo=umo,
+                )
+                nest_plugin = _make_fake_nest_plugin(
+                    nest_root,
+                    [{"id": "nb_test", "name": "测试日记本", "origin_umo": umo}],
+                )
+
                 old_cid = await conv_mgr.new_conversation(
                     umo,
                     event.get_platform_id(),
                     persona_id="persona_default",
                     content=[
-                        {"role": "user", "content": "明天 09:00 有会议提醒，顺便继续排查网关超时"},
-                        {"role": "assistant", "content": "好的，已记下明天 09:00 提醒和排查进度。"},
+                        {"role": "user", "content": "刚写完小窝日记"},
+                        {"role": "assistant", "content": "好的，准备换房。"},
                     ],
-                    title="爆破接续 2026-12-03 00:28",
+                    title="旧会话",
                 )
-
-                async def fake_get_provider_id(_umo: str) -> str:
-                    return "prov_primary"
-
-                async def fake_llm_generate(**kwargs):
-                    return SimpleNamespace(
-                        completion_text="前情提要：明天 09:00 会议提醒与网关超时排查进度待继续。"
-                    )
 
                 real_ctx = object.__new__(Context)
                 real_ctx.conversation_manager = conv_mgr
-                real_ctx.get_current_chat_provider_id = fake_get_provider_id
-                real_ctx.llm_generate = fake_llm_generate
+                real_ctx.get_registered_star = (
+                    lambda name: SimpleNamespace(name=name, star_cls=nest_plugin)
+                    if name == module.NEST_PLUGIN_NAME
+                    else None
+                )
 
                 plugin = module.BaoPoPlugin(
                     real_ctx,
@@ -563,18 +788,16 @@ def test_tool_cutover_real_430_tool_loop_with_event_writer_and_deferred_delete(t
                         "enable_cutover": True,
                         "enable_llm_tool": True,
                         "require_explicit_confirmation": True,
-                        "use_current_provider_for_summary": True,
                         "delete_old_conversation": True,
                     },
                 )
 
                 tool = FunctionTool(
                     name="perform_memory_transfer",
-                    description="执行上下文爆破换房",
+                    description="执行上下文爆破换房并自动带入小窝最新日记",
                     parameters={
                         "type": "object",
                         "properties": {
-                            "diary_summary": {"type": "string"},
                             "user_confirmed": {"type": "boolean"},
                         },
                     },
@@ -584,7 +807,6 @@ def test_tool_cutover_real_430_tool_loop_with_event_writer_and_deferred_delete(t
                 tool_set = ToolSet([tool])
                 provider = _FakeProvider()
 
-                # Run Turn 1 inside real session_lock_manager + ConversationEventWriter + ToolLoopAgentRunner
                 async with session_lock_manager.acquire_lock(umo):
                     loaded = await db.conversation_store.read_for_execution(old_cid)
                     assert loaded is not None
@@ -622,9 +844,8 @@ def test_tool_cutover_real_430_tool_loop_with_event_writer_and_deferred_delete(t
 
                     final_resp = runner.get_final_llm_resp()
                     assert final_resp is not None
-                    assert final_resp.completion_text == "换房完成了，我们可以在新会话里继续。"
+                    assert "换房完成了" in final_resp.completion_text
 
-                    # Before turn finishes and lock releases, old_cid must still exist and accept persistence!
                     assert await conv_mgr.get_conversation(umo, old_cid) is not None
 
                     saved = await save_agent_history(
@@ -638,11 +859,9 @@ def test_tool_cutover_real_430_tool_loop_with_event_writer_and_deferred_delete(t
                     assert saved is True
                     await writer.finish_turn("completed")
 
-                # Wait for deferred cleanup task scheduled by perform_memory_transfer
                 assert plugin._cleanup_tasks, "Expected deferred cleanup task to be scheduled"
                 await asyncio.gather(*list(plugin._cleanup_tasks))
 
-                # Old conversation must now be deleted; new conversation must be active with summary
                 assert await conv_mgr.get_conversation(umo, old_cid) is None
                 new_cid = await conv_mgr.get_curr_conversation_id(umo)
                 assert new_cid is not None and new_cid != old_cid
@@ -652,13 +871,13 @@ def test_tool_cutover_real_430_tool_loop_with_event_writer_and_deferred_delete(t
                 new_history = json.loads(new_conv.history)
                 assert len(new_history) == 1
                 assert new_history[0]["role"] == "system"
-                assert "09:00 会议提醒" in new_history[0]["content"]
+                assert "零点刚归档的小窝日记" in new_history[0]["content"]
+                assert "09:00 有会议提醒" in new_history[0]["content"]
 
-                # Follow-up turn on new_cid works cleanly
                 await conv_mgr.add_message_pair(
                     new_cid,
                     {"role": "user", "content": "继续刚才的话题"},
-                    {"role": "assistant", "content": "好的，已记住明天 09:00 会议提醒。"},
+                    {"role": "assistant", "content": "好的，明天 09:00 会议提醒我记着呢。"},
                 )
                 after = await conv_mgr.get_conversation(umo, new_cid)
                 assert [m["role"] for m in json.loads(after.history)] == ["system", "user", "assistant"]
@@ -669,7 +888,6 @@ def test_tool_cutover_real_430_tool_loop_with_event_writer_and_deferred_delete(t
 
 
 def test_tool_cutover_waits_for_active_agent_turn_and_sl_defers_when_turn_active(tmp_path: Path):
-    """Verifies active AgentTurn discovery and deferred deletion for both tool and concurrent /sl."""
     module, _ = _load_plugin_module()
     mem_sp = _InMemorySP()
 
@@ -719,22 +937,18 @@ def test_tool_cutover_waits_for_active_agent_turn_and_sl_defers_when_turn_active
                     {
                         "enable_cutover": True,
                         "enable_llm_tool": True,
-                        "use_current_provider_for_summary": False,
                         "delete_old_conversation": True,
+                        "nest_data_dir": str(tmp_path / "empty_nest"),
                     },
                 )
 
-                res = await plugin.perform_memory_transfer(
-                    event, diary_summary="带入新对话的前情提要", user_confirmed=True
-                )
+                res = await plugin.perform_memory_transfer(event, user_confirmed=True)
                 assert "爆破完成" in res
                 assert "自动清理" in res
 
-                # Give background task a chance to start awaiting fake_turn.result()
                 await asyncio.sleep(0.02)
                 assert await conv_mgr.get_conversation(umo, old_cid) is not None
 
-                # Once active turn settles, old_cid is deleted immediately without touching new_cid
                 fake_turn.finish()
                 await asyncio.gather(*list(plugin._cleanup_tasks))
                 assert await conv_mgr.get_conversation(umo, old_cid) is None
@@ -742,7 +956,6 @@ def test_tool_cutover_waits_for_active_agent_turn_and_sl_defers_when_turn_active
                 new_cid = await conv_mgr.get_curr_conversation_id(umo)
                 assert new_cid is not None and new_cid != old_cid
 
-                # Now simulate concurrent /sl while a turn is active on new_cid
                 sl_event = _make_event("/sl")
                 turn_on_new = _FakeTurn(new_cid, _make_event("正在聊着"))
                 fake_runtime.active_turn = (
@@ -765,72 +978,18 @@ def test_tool_cutover_waits_for_active_agent_turn_and_sl_defers_when_turn_active
     asyncio.run(_run())
 
 
-def test_history_to_text_filters_430_think_rag_reminders_and_long_tool_outputs():
-    module, _ = _load_plugin_module()
-    long_tool_output = "HEAD_MARKER_" + ("X" * 1500) + "_TAIL_MARKER"
-    history = [
-        {
-            "role": "system",
-            "content": (
-                f"{module.HANDOVER_HEADER}\n"
-                "旧备忘正文内容\n\n"
-                f"{module.HANDOVER_FOOTER}"
-            ),
-        },
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "那就晚安喽"},
-                {
-                    "type": "text",
-                    "text": (
-                        "<system_reminder>User ID: 2950506809, Nickname: 白熊不知道\n"
-                        "Current datetime: 2026-12-03 00:39 (CST), Weekday: Thursday</system_reminder>"
-                    ),
-                },
-                {
-                    "type": "text",
-                    "text": "<RAG-Faiss-Memory>陈年召回记忆内容不应进入总结</RAG-Faiss-Memory>",
-                    "_no_save": True,
-                },
-            ],
-        },
-        {
-            "role": "assistant",
-            "content": [
-                {"type": "think", "think": "内部思考过程不应泄漏", "encrypted": None},
-                {"type": "text", "text": "快去睡觉吧"},
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
-            ],
-        },
-        {
-            "role": "tool",
-            "content": long_tool_output,
-        },
-    ]
-
-    rendered = module._history_to_text(history)
-
-    assert "旧备忘正文内容" in rendered
-    assert module.HANDOVER_HEADER not in rendered
-    assert module.HANDOVER_FOOTER not in rendered
-    assert "那就晚安喽" in rendered
-    assert "[2026-12-03 00:39 (CST), Weekday: Thursday]" in rendered
-    assert "User ID:" not in rendered
-    assert "陈年召回记忆内容" not in rendered
-    assert "RAG-Faiss-Memory" not in rendered
-    assert "内部思考过程" not in rendered
-    assert "Assistant: think" not in rendered
-    assert "快去睡觉吧" in rendered
-    assert "[图片]" in rendered
-    assert "HEAD_MARKER_" in rendered
-    assert "_TAIL_MARKER" in rendered
-    assert "已省略" in rendered
-    assert len(rendered) < 1200
-
-
-def test_plugin_skill_contains_strict_anti_self_trigger_guardrails():
+def test_plugin_skill_and_readme_reflect_nest_enhancement_and_guardrails():
     skill_text = (PLUGIN_ROOT / "skills" / "context-cutover" / "SKILL.md").read_text(encoding="utf-8")
+    readme_text = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+
+    # Strict anti-self-trigger safety rules intact
+    assert "仅在用户明确指示" in skill_text
     assert "绝不允许私自或自行调用" in skill_text
     assert "严格禁令" in skill_text
-    assert "未获明确执行指令绝不调用" in skill_text
+    assert "绝不能自行触发" in skill_text
+    # No redundant read_diary or manual diary_summary
+    assert "diary_summary" not in skill_text
+    assert "不要再额外调用 `read_diary`" in skill_text
+    # README positions plugin as Nest external enhancement
+    assert "外部增强插件" in readme_text
+    assert "astrbot_plugin_nest_diary_connector" in readme_text

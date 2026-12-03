@@ -17,18 +17,17 @@
     "default": true,
     "hint": "推荐开启。模糊语境下工具会要求 bot 先追问确认。"
   },
-  "use_current_provider_for_summary": {
-    "type": "bool",
-    "description": "使用当前模型总结上下文",
-    "default": true,
-    "hint": "开启后爆破前会调用当前会话正在使用的模型生成前情提要。"
+  "recent_diary_hours": {
+    "type": "int",
+    "description": "小窝日记最近写入窗口（小时）",
+    "default": 36,
+    "hint": "仅带入最近 N 小时内写入的当日或昨日小窝日记（适配凌晨 00:00 跨日写昨日日记）；填 0 则不限制写入时长，仍严格按当日/昨日日期对齐。"
   },
-  "fallback_summary_provider_id": {
+  "nest_data_dir": {
     "type": "string",
-    "description": "备用总结模型",
-    "_special": "select_provider",
+    "description": "小窝数据目录覆盖路径（可选）",
     "default": "",
-    "hint": "当前模型总结失败时使用；不选择则不启用备用模型。"
+    "hint": "留空时自动从小窝插件实例或 AstrBot 默认 plugin_data 目录读取，通常无需填写。"
   },
   "enable_tool_policy_prompt": {
     "type": "bool",
@@ -39,7 +38,7 @@
   "tool_policy_prompt": {
     "type": "text",
     "description": "爆破工具调用规范",
-    "default": "你拥有一个名为 perform_memory_transfer 的工具，用于“爆破 / 换房 / 重置上下文但保留前情”。\n\n使用原则：\n1. 只有当用户明确要求“爆破”“直接重置”“reset”“换房”“重置下自己”等语义时，才可以调用该工具。\n2. 如果用户只是抱怨上下文乱、模型卡住、想清理一下，但没有明确说要立刻执行，先用自然语言追问确认。\n3. 不要因为“话题结束”“任务完成”“该翻篇了”等主观判断自动调用。\n4. 调用工具时必须给 diary_summary 写入前情提要，说明当前任务、重要事实、用户偏好、未完成事项和接续语气。\n5. 如果用户说“不要爆破”“别重置”“先不 reset”，绝对不要调用。\n6. 工具别名包括：爆破、换房、重置下自己、清理上下文并继续、睡大觉后接着聊。",
+    "default": "你拥有一个名为 perform_memory_transfer 的工具，用于“爆破 / 换房 / 重置上下文并自动接续小窝最新日记”。\n\n【最高禁令】除非用户明确要求并指示你执行，或由用户主动设置的定时任务触发，否则绝不能自行触发或私自调用！\n\n使用原则：\n1. 只有当用户明确要求“爆破”“直接重置”“reset”“换房”“重置下自己”等语义时，才可以调用该工具。\n2. 如果用户只是抱怨上下文乱、模型卡住、想清理一下，但没有明确说要立刻执行，先用自然语言追问确认。\n3. 不要因为“话题结束”“任务完成”“该翻篇了”等主观判断自动调用。\n4. 该工具会自动从小窝插件读取当前会话最近写入的日记并带入新会话；调用前不需要再调 read_diary，也不需要手写摘要。如果当前对话还没写入小窝日记且需要保留，可先写入小窝日记再调用本工具。\n5. 如果用户说“不要爆破”“别重置”“先不 reset”，绝对不要调用。\n6. 工具别名包括：爆破、换房、重置下自己、清理上下文并继续、睡大觉后接着聊。",
     "hint": "建议写成规则，不要写成聊天口吻。"
   },
   "install_context_cutover_skill": {
@@ -68,9 +67,9 @@
   },
   "scheduled_timezone": {
     "type": "string",
-    "description": "定时时区",
+    "description": "定时与日记对齐时区",
     "default": "Asia/Shanghai",
-    "hint": "默认使用北京时间。"
+    "hint": "默认使用北京时间，同时用于小窝日记的当日/昨日日期对齐。"
   },
   "scheduled_session": {
     "type": "string",
@@ -81,8 +80,7 @@
   "scheduled_note": {
     "type": "text",
     "description": "定时唤醒提示",
-    "default": "这是定时爆破任务。请先根据需要写入小窝日记，然后直接调用 perform_memory_transfer 完成爆破换房。",
+    "default": "这是定时爆破任务。请先根据需要写入小窝日记，然后直接调用 perform_memory_transfer 完成爆破换房（插件会自动带入小窝最新日记）。",
     "hint": "会作为定时任务唤醒 bot 的提示。"
   }
 }
-

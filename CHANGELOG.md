@@ -1,5 +1,15 @@
 # 更新日志
 
+## v0.3.0
+
+- **架构重构：明确定位为小窝插件（`astrbot_plugin_nest_diary_connector`）的外部增强插件**。
+- 移除内置 LLM 二次总结功能（删除 `use_current_provider_for_summary`、`fallback_summary_provider_id` 及总结提示词/历史转文本链路），彻底杜绝二次总结耗时、额外 token 消耗、摘要跨日滚雪球与元数据噪声。
+- 改为由爆破插件内部直接联动小窝插件实例（并支持只读回退到小窝插件数据目录），无需让 bot 额外调用 `read_diary` 或撰写 `diary_summary` 参数：
+  - 按当前会话 `unified_msg_origin` 只读精准匹配对应日记本，严格隔离不同会话，杜绝串群/跨人读取。
+  - 按配置时区对齐**当日或昨日**日记（适配凌晨 `00:00` 跨日写昨日日记场景），结合 `recent_diary_hours`（默认 `36` 小时）写入时间窗，仅取最新写入的 **1 篇**日记，避免多拿或误拿 WebUI 编辑过的陈年旧日记。
+  - 剥离 frontmatter 与 `/media/blobs/...` 等元数据噪声，仅保留日期、标题与干净正文注入新会话。
+- 简化 `perform_memory_transfer` 工具签名为仅接收 `user_confirmed`，增强 `/sl status` 显示小窝联动来源、匹配日记本与最近可带入日记信息，并同步更新 `README.md`、`_conf_schema.json` 与 `skills/context-cutover/SKILL.md`。
+
 ## v0.2.2
 
 - 强化插件自带 `skills/context-cutover/SKILL.md` 的工具调用安全规则：在 `description` 与原则首条明确“仅在用户明确指示（或用户主动配置的定时任务）下使用，严禁私自或自行调用”，完整继承本地旧副本的安全边界。
