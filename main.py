@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from datetime import datetime
@@ -13,7 +14,7 @@ from astrbot.core.agent.run_context import ContextWrapper
 
 
 PLUGIN_NAME = "astrbot_plugin_bao_po"
-PLUGIN_VERSION = "v0.2.0"
+PLUGIN_VERSION = "v0.2.1"
 SKILL_NAME = "context-cutover"
 SCHEDULE_JOB_NAME = "爆破定时换房"
 
@@ -152,10 +153,21 @@ class BaoPoPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig = None):
         super().__init__(context)
         self.config = config or {}
+        self._cleanup_tasks: set[asyncio.Task[Any]] = set()
 
     async def initialize(self):
         self._sync_skill_installation()
         await self._sync_scheduled_cutover()
+
+    async def terminate(self):
+        if not self._cleanup_tasks:
+            return
+        tasks = list(self._cleanup_tasks)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._cleanup_tasks.clear()
 
     @filter.command("sl")
     async def sl_command(self, event: AstrMessageEvent):
@@ -243,9 +255,10 @@ class BaoPoPlugin(Star):
         if not _bool_config(self.config, "enable_cutover", True):
             return "爆破功能当前未启用。"
 
-        message_event = _resolve_message_event(event)
+        raw_event = event
+        message_event = _resolve_message_event(raw_event)
         if message_event is None:
-            logger.warning(f"[爆破] 未能从工具调用上下文中取得 AstrBot 消息事件: {type(event).__name__}")
+            logger.warning(f"[爆破] 未能从工具调用上下文中取得 AstrBot 消息事件: {type(raw_event).__name__}")
             return "爆破失败：未能从工具调用上下文中取得 AstrBot 消息事件，请检查 AstrBot 版本或更新插件。"
         event = message_event
 
@@ -259,6 +272,12 @@ class BaoPoPlugin(Star):
 
         umo = event.unified_msg_origin
         curr_cid = await conv_mgr.get_curr_conversation_id(umo)
+        active_turn = self._find_active_turn_for_conversation(
+            umo=umo,
+            cid=curr_cid,
+            raw_event=raw_event,
+            event=event,
+        )
         conversation = None
         persona_id = None
         history: list[dict[str, Any]] = []
@@ -299,9 +318,191 @@ class BaoPoPlugin(Star):
         )
 
         if curr_cid and curr_cid != new_cid and _bool_config(self.config, "delete_old_conversation", True):
+            if source == "tool" or active_turn is not None or self._has_active_agent_callbacks(event):
+                self._schedule_old_conversation_deletion(
+                    conv_mgr=conv_mgr,
+                    umo=umo,
+                    old_cid=curr_cid,
+                    active_turn=active_turn,
+                    event=event,
+                )
+                return "爆破完成：已切换到新会话并注入前情提要，旧会话将在本轮回复结束后自动清理。"
             await conv_mgr.delete_conversation(umo, curr_cid)
 
         return "爆破完成：旧上下文已清理，前情提要已注入新会话。"
+
+    def _find_active_turn_for_conversation(
+        self,
+        *,
+        umo: str,
+        cid: str | None,
+        raw_event: Any,
+        event: AstrMessageEvent | None,
+    ) -> Any:
+        if isinstance(raw_event, ContextWrapper):
+            output_turn = getattr(raw_event.context, "_output_turn", None)
+            if output_turn is not None and not getattr(output_turn, "done", False):
+                turn_cid = getattr(getattr(output_turn, "session", None), "id", None)
+                if not cid or turn_cid == cid:
+                    return output_turn
+
+        agent_service = getattr(self.context, "agent", None)
+        runtimes = getattr(agent_service, "_runtimes", None)
+        if not isinstance(runtimes, dict):
+            return None
+
+        for runtime in runtimes.values():
+            active_turn_fn = getattr(runtime, "active_turn", None)
+            if callable(active_turn_fn):
+                try:
+                    turn = active_turn_fn(umo)
+                except Exception:
+                    turn = None
+                if turn is not None and not getattr(turn, "done", False):
+                    turn_cid = getattr(getattr(turn, "session", None), "id", None)
+                    turn_event = getattr(getattr(turn, "input", None), "event", None)
+                    if (cid and turn_cid == cid) or (event is not None and turn_event is event):
+                        return turn
+
+            sessions = getattr(runtime, "_sessions", None)
+            if isinstance(sessions, dict) and cid:
+                for profile in ("main", "subagent"):
+                    session = sessions.get((profile, cid))
+                    turn = getattr(session, "active_turn", None)
+                    if turn is not None and not getattr(turn, "done", False):
+                        return turn
+
+        return None
+
+    def _has_active_agent_callbacks(self, event: AstrMessageEvent | None) -> bool:
+        if event is None:
+            return False
+        try:
+            from astrbot.core.utils.active_event_registry import active_event_registry
+
+            callbacks = getattr(active_event_registry, "_agent_stop_callbacks", None)
+            if isinstance(callbacks, dict):
+                return bool(callbacks.get(event))
+        except Exception:
+            pass
+        return False
+
+    def _schedule_old_conversation_deletion(
+        self,
+        *,
+        conv_mgr: Any,
+        umo: str,
+        old_cid: str,
+        active_turn: Any = None,
+        event: AstrMessageEvent | None = None,
+    ) -> asyncio.Task[Any]:
+        task = asyncio.create_task(
+            self._delete_old_conversation_after_turn(
+                conv_mgr=conv_mgr,
+                umo=umo,
+                old_cid=old_cid,
+                active_turn=active_turn,
+                event=event,
+            )
+        )
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._cleanup_tasks.discard)
+        return task
+
+    async def _delete_old_conversation_after_turn(
+        self,
+        *,
+        conv_mgr: Any,
+        umo: str,
+        old_cid: str,
+        active_turn: Any = None,
+        event: AstrMessageEvent | None = None,
+    ) -> None:
+        # Yield once so the tool call returns to ToolLoopAgentRunner before any cleanup check.
+        await asyncio.sleep(0)
+
+        turn_to_wait = active_turn
+        if turn_to_wait is None:
+            turn_to_wait = self._find_active_turn_for_conversation(
+                umo=umo,
+                cid=old_cid,
+                raw_event=None,
+                event=event,
+            )
+
+        settled_via_turn = False
+        waited_turns: set[int] = set()
+        while turn_to_wait is not None and id(turn_to_wait) not in waited_turns:
+            waited_turns.add(id(turn_to_wait))
+            result_fn = getattr(turn_to_wait, "result", None)
+            if callable(result_fn) and not getattr(turn_to_wait, "done", False):
+                try:
+                    await asyncio.wait_for(result_fn(), timeout=120.0)
+                    settled_via_turn = True
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+            elif getattr(turn_to_wait, "done", False):
+                settled_via_turn = True
+
+            session = getattr(turn_to_wait, "session", None)
+            next_turn = getattr(session, "active_turn", None)
+            if (
+                next_turn is not None
+                and next_turn is not turn_to_wait
+                and getattr(session, "id", None) == old_cid
+            ):
+                turn_to_wait = next_turn
+            else:
+                break
+
+        if not settled_via_turn:
+            await self._wait_for_session_lock_release(umo, old_cid)
+            await self._wait_for_agent_callbacks_clear(event)
+
+        try:
+            latest_cid = await conv_mgr.get_curr_conversation_id(umo)
+            if latest_cid == old_cid:
+                logger.info(f"[爆破] 跳过旧会话延迟清理，该会话仍为当前选中会话: {old_cid}")
+                return
+            await conv_mgr.delete_conversation(umo, old_cid)
+            logger.info(f"[爆破] 旧会话已在本轮结束后清理: {old_cid}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(f"[爆破] 延迟清理旧会话失败 cid={old_cid}: {exc}")
+
+    async def _wait_for_session_lock_release(self, umo: str, old_cid: str) -> None:
+        try:
+            from astrbot.core.utils.session_lock import session_lock_manager
+        except Exception:
+            return
+
+        keys = [umo]
+        if old_cid and old_cid != umo:
+            keys.append(old_cid)
+
+        async def _acquire_and_release(lock_key: str) -> None:
+            async with session_lock_manager.acquire_lock(lock_key):
+                return
+
+        for key in keys:
+            try:
+                await asyncio.wait_for(_acquire_and_release(key), timeout=120.0)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(f"[爆破] 等待会话锁释放失败 key={key}: {exc}")
+
+    async def _wait_for_agent_callbacks_clear(self, event: AstrMessageEvent | None) -> None:
+        if event is None:
+            return
+        deadline = asyncio.get_running_loop().time() + 120.0
+        while self._has_active_agent_callbacks(event):
+            if asyncio.get_running_loop().time() >= deadline:
+                break
+            await asyncio.sleep(0.05)
 
     async def _build_summary(
         self,

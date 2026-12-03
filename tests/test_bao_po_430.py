@@ -15,19 +15,26 @@ import pytest
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.message_components import Plain
 from astrbot.api.platform import AstrBotMessage, MessageMember, MessageType, PlatformMetadata
-from astrbot.api.provider import ProviderRequest
+from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context
+from astrbot.core.agent.hooks import BaseAgentRunHooks
 from astrbot.core.agent.message import load_messages
 from astrbot.core.agent.run_context import ContextWrapper
+from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
+from astrbot.core.agent.tool import FunctionTool, ToolSet
 from astrbot.core.astr_agent_runtime.context import AstrAgentContext
+from astrbot.core.astr_agent_runtime.history import save_agent_history
+from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
 from astrbot.core.config import AstrBotConfig
 from astrbot.core.conversation_mgr import ConversationManager
 from astrbot.core.cron.manager import CronJobManager
 from astrbot.core.db.sqlite import SQLiteDatabase
+from astrbot.core.provider.entities import ProviderMeta
 from astrbot.core.skills.skill_manager import SkillManager
 from astrbot.core.star.star_manager import PluginManager
 from astrbot.core.star.tool_execution import call_local_llm_tool
 from astrbot.core.utils.active_event_registry import active_event_registry
+from astrbot.core.utils.session_lock import session_lock_manager
 
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -115,7 +122,7 @@ def test_import_no_deprecation_warning_and_metadata_valid(tmp_path: Path):
     meta = PluginManager._load_plugin_metadata(str(PLUGIN_ROOT))
     assert meta is not None
     assert meta.name == "astrbot_plugin_bao_po"
-    assert meta.version == "v0.2.0"
+    assert meta.version == "v0.2.1"
     assert meta.astrbot_version == ">=4.30.0,<5"
     assert meta.links.get("repository") == "https://github.com/zzz27578/astrbot_plugin_baopo"
 
@@ -471,5 +478,288 @@ def test_cron_manager_signatures_and_sync_lifecycle():
         cfg["enable_scheduled_cutover"] = False
         await plugin._sync_scheduled_cutover()
         assert cron_mgr.jobs == []
+
+    asyncio.run(_run())
+
+
+def test_tool_cutover_real_430_tool_loop_with_event_writer_and_deferred_delete(tmp_path: Path):
+    """Reproduces the 2026-12-03 00:37:27 ConversationPersistenceError incident end-to-end.
+
+    When perform_memory_transfer runs inside ToolLoopAgentRunner with an active
+    AstrBot 4.30 ConversationEventWriter bound to old_cid and delete_old_conversation=True,
+    old_cid MUST remain alive until tool result persistence, final assistant reply,
+    save_agent_history, and writer.finish_turn() complete, and MUST be deleted immediately after.
+    """
+    module, _ = _load_plugin_module()
+    mem_sp = _InMemorySP()
+
+    class _FakeProvider:
+        def __init__(self):
+            self.provider_config = {"id": "fake_prov", "type": "openai_chat_completion"}
+            self.calls: list[dict] = []
+
+        def meta(self) -> ProviderMeta:
+            return ProviderMeta(id="fake_prov", model="fake-model", type="openai_chat_completion")
+
+        def get_model(self) -> str:
+            return "fake-model"
+
+        def get_supported_modalities(self):
+            return ["text"]
+
+        async def text_chat(self, **kwargs) -> LLMResponse:
+            self.calls.append(kwargs)
+            if len(self.calls) == 1:
+                return LLMResponse(
+                    role="tool",
+                    tools_call_name=["perform_memory_transfer"],
+                    tools_call_args=[
+                        {
+                            "diary_summary": "用户要求再次执行爆破换房，保留接口超时排查进度与明日日程提醒。",
+                            "user_confirmed": True,
+                        }
+                    ],
+                    tools_call_ids=["call_baopo_1"],
+                )
+            # Second step in the same turn must see the tool result and produce a clean closing reply.
+            return LLMResponse(role="assistant", completion_text="换房完成了，我们可以在新会话里继续。")
+
+    async def _run():
+        db = SQLiteDatabase(str(tmp_path / "tool_loop_430.db"))
+        await db.initialize()
+        try:
+            with patch("astrbot.core.conversation_mgr.sp", mem_sp):
+                conv_mgr = ConversationManager(db)
+                event = _make_event("那再爆破一次吧")
+                umo = event.unified_msg_origin
+
+                old_cid = await conv_mgr.new_conversation(
+                    umo,
+                    event.get_platform_id(),
+                    persona_id="persona_default",
+                    content=[
+                        {"role": "user", "content": "明天 09:00 有会议提醒，顺便继续排查网关超时"},
+                        {"role": "assistant", "content": "好的，已记下明天 09:00 提醒和排查进度。"},
+                    ],
+                    title="爆破接续 2026-12-03 00:28",
+                )
+
+                async def fake_get_provider_id(_umo: str) -> str:
+                    return "prov_primary"
+
+                async def fake_llm_generate(**kwargs):
+                    return SimpleNamespace(
+                        completion_text="前情提要：明天 09:00 会议提醒与网关超时排查进度待继续。"
+                    )
+
+                real_ctx = object.__new__(Context)
+                real_ctx.conversation_manager = conv_mgr
+                real_ctx.get_current_chat_provider_id = fake_get_provider_id
+                real_ctx.llm_generate = fake_llm_generate
+
+                plugin = module.BaoPoPlugin(
+                    real_ctx,
+                    {
+                        "enable_cutover": True,
+                        "enable_llm_tool": True,
+                        "require_explicit_confirmation": True,
+                        "use_current_provider_for_summary": True,
+                        "delete_old_conversation": True,
+                    },
+                )
+
+                tool = FunctionTool(
+                    name="perform_memory_transfer",
+                    description="执行上下文爆破换房",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "diary_summary": {"type": "string"},
+                            "user_confirmed": {"type": "boolean"},
+                        },
+                    },
+                    handler=plugin.perform_memory_transfer,
+                    handler_module_path="astrbot_plugin_bao_po.main",
+                )
+                tool_set = ToolSet([tool])
+                provider = _FakeProvider()
+
+                # Run Turn 1 inside real session_lock_manager + ConversationEventWriter + ToolLoopAgentRunner
+                async with session_lock_manager.acquire_lock(umo):
+                    loaded = await db.conversation_store.read_for_execution(old_cid)
+                    assert loaded is not None
+                    conv_read, snapshot = loaded
+                    writer = await conv_mgr.create_event_writer(
+                        old_cid,
+                        unified_msg_origin=umo,
+                        snapshot=snapshot,
+                        link_display=False,
+                    )
+                    await writer.start_turn({"kind": "agent", "umo": umo})
+
+                    req = ProviderRequest(
+                        prompt="那再爆破一次吧",
+                        system_prompt="你是一个助手。",
+                        contexts=list(conv_read.content or []),
+                        func_tool=tool_set,
+                        conversation=conv_mgr.to_legacy_conversation(conv_read),
+                    )
+                    runner = ToolLoopAgentRunner()
+                    await runner.reset(
+                        provider=provider,
+                        request=req,
+                        run_context=ContextWrapper(
+                            context=AstrAgentContext(context=real_ctx, event=event),
+                            tool_call_timeout=30,
+                        ),
+                        tool_executor=FunctionToolExecutor(),
+                        agent_hooks=BaseAgentRunHooks(),
+                        conversation_event_sink=writer.consume,
+                        streaming=False,
+                    )
+                    async for _ in runner.step_until_done(5):
+                        pass
+
+                    final_resp = runner.get_final_llm_resp()
+                    assert final_resp is not None
+                    assert final_resp.completion_text == "换房完成了，我们可以在新会话里继续。"
+
+                    # Before turn finishes and lock releases, old_cid must still exist and accept persistence!
+                    assert await conv_mgr.get_conversation(umo, old_cid) is not None
+
+                    saved = await save_agent_history(
+                        req=req,
+                        llm_response=final_resp,
+                        all_messages=runner.run_context.messages,
+                        runner_stats=runner.stats,
+                        writer=writer,
+                        commit=lambda h, t: conv_mgr.update_conversation(umo, old_cid, history=h, token_usage=t),
+                    )
+                    assert saved is True
+                    await writer.finish_turn("completed")
+
+                # Wait for deferred cleanup task scheduled by perform_memory_transfer
+                assert plugin._cleanup_tasks, "Expected deferred cleanup task to be scheduled"
+                await asyncio.gather(*list(plugin._cleanup_tasks))
+
+                # Old conversation must now be deleted; new conversation must be active with summary
+                assert await conv_mgr.get_conversation(umo, old_cid) is None
+                new_cid = await conv_mgr.get_curr_conversation_id(umo)
+                assert new_cid is not None and new_cid != old_cid
+                new_conv = await conv_mgr.get_conversation(umo, new_cid)
+                assert new_conv is not None
+                assert new_conv.persona_id == "persona_default"
+                new_history = json.loads(new_conv.history)
+                assert len(new_history) == 1
+                assert new_history[0]["role"] == "system"
+                assert "09:00 会议提醒" in new_history[0]["content"]
+
+                # Follow-up turn on new_cid works cleanly
+                await conv_mgr.add_message_pair(
+                    new_cid,
+                    {"role": "user", "content": "继续刚才的话题"},
+                    {"role": "assistant", "content": "好的，已记住明天 09:00 会议提醒。"},
+                )
+                after = await conv_mgr.get_conversation(umo, new_cid)
+                assert [m["role"] for m in json.loads(after.history)] == ["system", "user", "assistant"]
+        finally:
+            await db.engine.dispose()
+
+    asyncio.run(_run())
+
+
+def test_tool_cutover_waits_for_active_agent_turn_and_sl_defers_when_turn_active(tmp_path: Path):
+    """Verifies active AgentTurn discovery and deferred deletion for both tool and concurrent /sl."""
+    module, _ = _load_plugin_module()
+    mem_sp = _InMemorySP()
+
+    class _FakeTurn:
+        def __init__(self, cid: str, event: AstrMessageEvent):
+            self.session = SimpleNamespace(id=cid, active_turn=self)
+            self.input = SimpleNamespace(event=event)
+            self._fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+        @property
+        def done(self) -> bool:
+            return self._fut.done()
+
+        async def result(self) -> str:
+            return await self._fut
+
+        def finish(self) -> None:
+            self.session.active_turn = None
+            if not self._fut.done():
+                self._fut.set_result("completed")
+
+    async def _run():
+        db = SQLiteDatabase(str(tmp_path / "active_turn_430.db"))
+        await db.initialize()
+        try:
+            with patch("astrbot.core.conversation_mgr.sp", mem_sp):
+                conv_mgr = ConversationManager(db)
+                event = _make_event("直接爆破")
+                umo = event.unified_msg_origin
+                old_cid = await conv_mgr.new_conversation(
+                    umo,
+                    event.get_platform_id(),
+                    content=[{"role": "user", "content": "旧话题"}],
+                )
+
+                fake_turn = _FakeTurn(old_cid, event)
+                fake_runtime = SimpleNamespace(
+                    active_turn=lambda target_umo: fake_turn if target_umo == umo and not fake_turn.done else None,
+                    _sessions={("main", old_cid): fake_turn.session},
+                )
+                ctx = SimpleNamespace(
+                    conversation_manager=conv_mgr,
+                    agent=SimpleNamespace(_runtimes={"astrbot": fake_runtime}),
+                )
+                plugin = module.BaoPoPlugin(
+                    ctx,
+                    {
+                        "enable_cutover": True,
+                        "enable_llm_tool": True,
+                        "use_current_provider_for_summary": False,
+                        "delete_old_conversation": True,
+                    },
+                )
+
+                res = await plugin.perform_memory_transfer(
+                    event, diary_summary="带入新对话的前情提要", user_confirmed=True
+                )
+                assert "爆破完成" in res
+                assert "自动清理" in res
+
+                # Give background task a chance to start awaiting fake_turn.result()
+                await asyncio.sleep(0.02)
+                assert await conv_mgr.get_conversation(umo, old_cid) is not None
+
+                # Once active turn settles, old_cid is deleted immediately without touching new_cid
+                fake_turn.finish()
+                await asyncio.gather(*list(plugin._cleanup_tasks))
+                assert await conv_mgr.get_conversation(umo, old_cid) is None
+
+                new_cid = await conv_mgr.get_curr_conversation_id(umo)
+                assert new_cid is not None and new_cid != old_cid
+
+                # Now simulate concurrent /sl while a turn is active on new_cid
+                sl_event = _make_event("/sl")
+                turn_on_new = _FakeTurn(new_cid, _make_event("正在聊着"))
+                fake_runtime.active_turn = (
+                    lambda target_umo: turn_on_new if target_umo == umo and not turn_on_new.done else None
+                )
+                fake_runtime._sessions = {("main", new_cid): turn_on_new.session}
+
+                sl_results = [r async for r in plugin.sl_command(sl_event)]
+                assert len(sl_results) == 1
+                assert "爆破完成" in sl_results[0].get_plain_text()
+                await asyncio.sleep(0.02)
+                assert await conv_mgr.get_conversation(umo, new_cid) is not None
+
+                turn_on_new.finish()
+                await asyncio.gather(*list(plugin._cleanup_tasks))
+                assert await conv_mgr.get_conversation(umo, new_cid) is None
+        finally:
+            await db.engine.dispose()
 
     asyncio.run(_run())

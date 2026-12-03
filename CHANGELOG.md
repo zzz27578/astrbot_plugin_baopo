@@ -1,5 +1,11 @@
 # 更新日志
 
+## v0.2.1
+
+- 修复在 AstrBot `4.30.0` 事件溯源持久化（`ConversationEventWriter`）下，通过 LLM 工具 `perform_memory_transfer` 触发爆破且启用 `delete_old_conversation` 时，因在当前轮次尚未结算前同步删除旧会话而触发 `ConversationPersistenceError: Conversation context was not acknowledged`（`ValueError: Conversation not found`）导致本轮回复失败的问题。
+- 在 LLM 工具调用或检测到当前会话存在活跃 `AgentTurn` 时，改为先完成新会话创建与前情提要注入、并立即切换 `sel_conv_id`，待当前轮次完成工具结果落盘、自然回复用户并释放会话执行锁后，再自动清理旧会话。
+- 新增 `terminate()` 清理未完成的后台清理任务，并补充基于真实 AstrBot `4.30.0` `ConversationEventWriter` + `ToolLoopAgentRunner` + `MainAgentSession` 的端到端回归测试。
+
 ## v0.2.0
 
 - 纯净适配 AstrBot `4.30.0`，移除已弃用的 `@register` 装饰器并消除 `DeprecationWarning`。
